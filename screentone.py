@@ -2,11 +2,94 @@ from __future__ import annotations
 
 import argparse
 import math
+import sys
 from pathlib import Path
 import tkinter as tk
-from tkinter import filedialog
+from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image
+
+
+def _tk_hidden_owner() -> tk.Tk:
+    """
+    Tk master for dialogs. On Windows, a withdrawn() root often breaks modal
+    Toplevels and native file dialogs (process hangs with no visible UI).
+    """
+    r = tk.Tk()
+    r.title("Screentone")
+    r.resizable(False, False)
+    r.overrideredirect(True)
+    sw = r.winfo_screenwidth()
+    sh = r.winfo_screenheight()
+    r.geometry(f"1x1+{sw + 500}+{sh + 500}")
+    r.update_idletasks()
+    return r
+
+
+def _error_log_path() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / "screentone_error.log"
+    return Path(__file__).resolve().parent / "screentone_error.log"
+
+
+def _is_frozen_exe() -> bool:
+    return bool(getattr(sys, "frozen", False))
+
+
+def _notify_gui_done_saved(output_paths: list[Path]) -> None:
+    """Windowed exe has no console; confirm where files were written."""
+    if not _is_frozen_exe() or not output_paths:
+        return
+    if len(output_paths) == 1:
+        p = output_paths[0]
+        msg = (
+            f"Saved screentone image to:\n{p}\n\n"
+            "Files are saved where you chose in the save/folder dialog, "
+            "not automatically next to Screentone.exe."
+        )
+    else:
+        folder = output_paths[0].parent
+        names = "\n".join(f"• {p.name}" for p in output_paths[:15])
+        extra = ""
+        if len(output_paths) > 15:
+            extra = f"\n… and {len(output_paths) - 15} more"
+        msg = (
+            f"Saved {len(output_paths)} images to:\n{folder}\n\n{names}{extra}\n\n"
+            "The folder above is what you picked—not necessarily the same folder as the .exe."
+        )
+    r = _tk_hidden_owner()
+    try:
+        messagebox.showinfo("Screentone", msg, parent=r)
+    finally:
+        r.destroy()
+
+
+def _report_fatal(exc: BaseException) -> None:
+    import traceback
+
+    text = traceback.format_exc()
+    log_path = _error_log_path()
+    try:
+        log_path.write_text(text, encoding="utf-8")
+    except OSError:
+        pass
+    msg = (
+        f"{type(exc).__name__}: {exc}\n\n"
+        f"Full details were saved to:\n{log_path}"
+    )
+    try:
+        r = _tk_hidden_owner()
+        try:
+            messagebox.showerror("Screentone", msg, parent=r)
+        finally:
+            r.destroy()
+    except Exception:
+        try:
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(0, msg[:1023], "Screentone error", 0x10)
+        except Exception:
+            pass
 
 
 def build_screentone(
@@ -155,12 +238,133 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def choose_paths_with_dialog() -> tuple[list[Path], Path | None, Path | None]:
-    root = tk.Tk()
-    root.withdraw()
-    root.attributes("-topmost", True)
+def show_settings_dialog(parent: tk.Misc, args: argparse.Namespace) -> bool:
+    """
+    Modal dialog to adjust conversion options. Updates args in place.
+    Returns True if OK, False if cancelled.
+    """
+    ok_clicked = False
 
+    win = tk.Toplevel(parent)
+    win.title("Screentone settings")
+    win.resizable(False, False)
+    win.transient(parent)
+
+    cell_var = tk.IntVar(value=args.cell_size)
+    min_var = tk.StringVar(value=str(args.min_dot_scale))
+    max_var = tk.StringVar(value=str(args.max_dot_scale))
+    gamma_var = tk.StringVar(value=str(args.darkness_gamma))
+    invert_var = tk.BooleanVar(value=args.invert)
+
+    main = ttk.Frame(win, padding=12)
+    main.grid(row=0, column=0, sticky="nsew")
+
+    ttk.Label(main, text="Cell size (pixels)").grid(row=0, column=0, sticky="w", pady=(0, 2))
+    ttk.Spinbox(main, from_=2, to=128, textvariable=cell_var, width=8).grid(
+        row=0, column=1, sticky="w", pady=(0, 2)
+    )
+    ttk.Label(
+        main,
+        text="Larger = bigger dots / coarser screen.",
+        font=("TkDefaultFont", 8),
+        foreground="gray",
+    ).grid(row=1, column=0, columnspan=2, sticky="w")
+
+    ttk.Label(main, text="Min dot scale (0–1)").grid(row=2, column=0, sticky="w", pady=(8, 2))
+    ttk.Entry(main, textvariable=min_var, width=10).grid(row=2, column=1, sticky="w", pady=(8, 2))
+
+    ttk.Label(main, text="Max dot scale (0–1)").grid(row=3, column=0, sticky="w", pady=(0, 2))
+    ttk.Entry(main, textvariable=max_var, width=10).grid(row=3, column=1, sticky="w", pady=(0, 2))
+
+    ttk.Label(main, text="Darkness gamma (>0)").grid(row=4, column=0, sticky="w", pady=(0, 2))
+    ttk.Entry(main, textvariable=gamma_var, width=10).grid(row=4, column=1, sticky="w", pady=(0, 2))
+    ttk.Label(
+        main,
+        text="Lower deepens shadows; 1.0 is linear.",
+        font=("TkDefaultFont", 8),
+        foreground="gray",
+    ).grid(row=5, column=0, columnspan=2, sticky="w")
+
+    ttk.Checkbutton(main, text="Invert brightness before conversion", variable=invert_var).grid(
+        row=6, column=0, columnspan=2, sticky="w", pady=(8, 0)
+    )
+
+    btn_row = ttk.Frame(main)
+    btn_row.grid(row=7, column=0, columnspan=2, pady=(16, 0), sticky="e")
+
+    def on_ok() -> None:
+        nonlocal ok_clicked
+        try:
+            c = int(cell_var.get())
+            mn = float(min_var.get().strip())
+            mx = float(max_var.get().strip())
+            g = float(gamma_var.get().strip())
+        except ValueError:
+            messagebox.showerror(
+                "Invalid value",
+                "Please enter valid numbers for all fields.",
+                parent=win,
+            )
+            return
+        if c < 2:
+            messagebox.showerror(
+                "Invalid value",
+                "Cell size must be at least 2.",
+                parent=win,
+            )
+            return
+        if not (0.0 <= mn <= mx <= 1.0):
+            messagebox.showerror(
+                "Invalid value",
+                "Dot scales must satisfy 0.0 ≤ min ≤ max ≤ 1.0.",
+                parent=win,
+            )
+            return
+        if g <= 0.0:
+            messagebox.showerror(
+                "Invalid value",
+                "Darkness gamma must be greater than 0.",
+                parent=win,
+            )
+            return
+        args.cell_size = c
+        args.min_dot_scale = mn
+        args.max_dot_scale = mx
+        args.darkness_gamma = g
+        args.invert = invert_var.get()
+        ok_clicked = True
+        win.destroy()
+
+    def on_cancel() -> None:
+        win.destroy()
+
+    ttk.Button(btn_row, text="Cancel", command=on_cancel).pack(side="right", padx=(8, 0))
+    ttk.Button(btn_row, text="OK", command=on_ok).pack(side="right")
+    win.protocol("WM_DELETE_WINDOW", on_cancel)
+
+    win.update_idletasks()
+    try:
+        win.wait_visibility()
+    except tk.TclError:
+        pass
+    win.grab_set()
+    try:
+        win.attributes("-topmost", True)
+    except tk.TclError:
+        pass
+    win.lift()
+    win.focus_force()
+    parent.update()
+
+    parent.wait_window(win)
+    return ok_clicked
+
+
+def choose_input_output_paths(
+    master: tk.Misc,
+) -> tuple[list[Path], Path | None, Path | None]:
     input_paths = filedialog.askopenfilenames(
+        parent=master,
         title="Select one or more input images",
         filetypes=[
             ("Image files", "*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff *.webp"),
@@ -168,13 +372,13 @@ def choose_paths_with_dialog() -> tuple[list[Path], Path | None, Path | None]:
         ],
     )
     if not input_paths:
-        root.destroy()
         raise SystemExit("No input files selected.")
 
     selected_inputs = [Path(p) for p in input_paths]
     if len(selected_inputs) == 1:
         input_suffix = selected_inputs[0].suffix.lower() or ".png"
         output_path = filedialog.asksaveasfilename(
+            parent=master,
             title="Save screentone image as",
             defaultextension=input_suffix,
             initialfile=f"{selected_inputs[0].stem}_screentone{input_suffix}",
@@ -187,16 +391,15 @@ def choose_paths_with_dialog() -> tuple[list[Path], Path | None, Path | None]:
                 ("All files", "*.*"),
             ],
         )
-        root.destroy()
         if not output_path:
             raise SystemExit("No output file selected.")
         return selected_inputs, Path(output_path), None
 
     output_dir = filedialog.askdirectory(
+        parent=master,
         title="Select output folder for batch conversion",
         mustexist=True,
     )
-    root.destroy()
     if not output_dir:
         raise SystemExit("No output folder selected.")
     return selected_inputs, None, Path(output_dir)
@@ -237,17 +440,34 @@ def main() -> None:
         convert_one_file(args, args.input, out)
         return
 
-    # GUI mode: choose files (single or multiple) and matching output target(s).
-    input_paths, single_output, output_dir = choose_paths_with_dialog()
+    # GUI mode: settings dialog, then file/output pickers.
+    root = _tk_hidden_owner()
+    try:
+        if not show_settings_dialog(root, args):
+            raise SystemExit(0)
+        input_paths, single_output, output_dir = choose_input_output_paths(root)
+    finally:
+        root.destroy()
+
     if single_output is not None:
         convert_one_file(args, input_paths[0], single_output)
+        _notify_gui_done_saved([single_output])
         return
 
     assert output_dir is not None
+    written: list[Path] = []
     for input_path in input_paths:
         output_path = output_dir / f"{input_path.stem}_screentone{input_path.suffix}"
         convert_one_file(args, input_path, output_path)
+        written.append(output_path)
+    _notify_gui_done_saved(written)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except BaseException as exc:
+        _report_fatal(exc)
+        sys.exit(1)
