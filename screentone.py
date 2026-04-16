@@ -409,7 +409,10 @@ def convert_one_file(args: argparse.Namespace, input_path: Path, output_path: Pa
     if not input_path.exists():
         raise FileNotFoundError(f"Input file not found: {input_path}")
 
-    img = Image.open(input_path).convert("L")
+    with Image.open(input_path) as src:
+        has_alpha = ("A" in src.getbands()) or ("transparency" in src.info)
+        rgba = src.convert("RGBA") if has_alpha else None
+        img = (rgba if rgba is not None else src).convert("L")
     if args.invert:
         img = Image.eval(img, lambda p: 255 - p)
 
@@ -421,8 +424,18 @@ def convert_one_file(args: argparse.Namespace, input_path: Path, output_path: Pa
         darkness_gamma=args.darkness_gamma,
     )
 
+    out_image: Image.Image = tone
+    if rgba is not None:
+        alpha = rgba.getchannel("A")
+        out_image = Image.merge("LA", (tone, alpha))
+
+    if rgba is not None and output_path.suffix.lower() in {".jpg", ".jpeg"}:
+        raise ValueError(
+            "JPEG does not support transparency. Choose PNG/WebP/TIFF to preserve alpha."
+        )
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    tone.save(output_path)
+    out_image.save(output_path)
     print(f"Saved screentone image to: {output_path}")
 
 
