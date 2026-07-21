@@ -7,7 +7,13 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from PIL import Image
+from PIL import Image, ImageTk
+
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD  # type: ignore[import-not-found]
+except ImportError:
+    DND_FILES = None
+    TkinterDnD = None
 
 
 def _tk_hidden_owner() -> tk.Tk:
@@ -24,6 +30,15 @@ def _tk_hidden_owner() -> tk.Tk:
     r.geometry(f"1x1+{sw + 500}+{sh + 500}")
     r.update_idletasks()
     return r
+
+
+def _tk_window_owner() -> tk.Tk:
+    if TkinterDnD is not None:
+        root = TkinterDnD.Tk()
+    else:
+        root = tk.Tk()
+    root.title("Screentone")
+    return root
 
 
 def _error_log_path() -> Path:
@@ -439,6 +454,301 @@ def convert_one_file(args: argparse.Namespace, input_path: Path, output_path: Pa
     print(f"Saved screentone image to: {output_path}")
 
 
+def _parse_drop_files(raw: str) -> list[Path]:
+    paths: list[Path] = []
+    i = 0
+    while i < len(raw):
+        if raw[i].isspace():
+            i += 1
+            continue
+        if raw[i] == "{":
+            j = raw.find("}", i + 1)
+            if j == -1:
+                part = raw[i + 1 :]
+                i = len(raw)
+            else:
+                part = raw[i + 1 : j]
+                i = j + 1
+        else:
+            j = i
+            while j < len(raw) and not raw[j].isspace():
+                j += 1
+            part = raw[i:j]
+            i = j
+        part = part.strip().strip('"')
+        if part:
+            p = Path(part)
+            if p.exists():
+                paths.append(p)
+    return paths
+
+
+class ScreentoneWindow:
+    def __init__(self, root: tk.Tk, args: argparse.Namespace) -> None:
+        self.root = root
+        self.args = args
+        self.input_path: Path | None = None
+        self.source_luma: Image.Image | None = None
+        self.source_rgba: Image.Image | None = None
+        self.preview_photo: ImageTk.PhotoImage | None = None
+        self.preview_job: str | None = None
+
+        self.cell_var = tk.IntVar(value=args.cell_size)
+        self.min_var = tk.DoubleVar(value=args.min_dot_scale)
+        self.max_var = tk.DoubleVar(value=args.max_dot_scale)
+        self.gamma_var = tk.DoubleVar(value=args.darkness_gamma)
+        self.invert_var = tk.BooleanVar(value=args.invert)
+        self.status_var = tk.StringVar(
+            value="Drop an image here or click Open Image."
+        )
+
+        self._build_ui()
+        self._update_drop_support_message()
+
+    def _build_ui(self) -> None:
+        self.root.geometry("1200x780")
+        self.root.minsize(980, 620)
+        self.root.columnconfigure(1, weight=1)
+        self.root.rowconfigure(0, weight=1)
+
+        controls = ttk.Frame(self.root, padding=12)
+        controls.grid(row=0, column=0, sticky="ns")
+
+        ttk.Button(controls, text="Open Image", command=self.open_image).grid(
+            row=0, column=0, sticky="ew"
+        )
+        ttk.Button(controls, text="Export", command=self.export_image).grid(
+            row=1, column=0, sticky="ew", pady=(8, 12)
+        )
+
+        ttk.Label(controls, text="Cell size").grid(row=2, column=0, sticky="w")
+        cell_spin = ttk.Spinbox(
+            controls,
+            from_=2,
+            to=128,
+            textvariable=self.cell_var,
+            width=10,
+            command=self.request_preview_update,
+        )
+        cell_spin.grid(row=3, column=0, sticky="ew", pady=(0, 10))
+        cell_spin.bind("<KeyRelease>", self.request_preview_update)
+
+        ttk.Label(controls, text="Min dot scale").grid(row=4, column=0, sticky="w")
+        min_scale = ttk.Scale(
+            controls,
+            from_=0.0,
+            to=1.0,
+            variable=self.min_var,
+            command=lambda _x: self.request_preview_update(),
+        )
+        min_scale.grid(row=5, column=0, sticky="ew")
+
+        ttk.Label(controls, text="Max dot scale").grid(
+            row=6, column=0, sticky="w", pady=(10, 0)
+        )
+        max_scale = ttk.Scale(
+            controls,
+            from_=0.0,
+            to=1.0,
+            variable=self.max_var,
+            command=lambda _x: self.request_preview_update(),
+        )
+        max_scale.grid(row=7, column=0, sticky="ew")
+
+        ttk.Label(controls, text="Darkness gamma").grid(
+            row=8, column=0, sticky="w", pady=(10, 0)
+        )
+        gamma_scale = ttk.Scale(
+            controls,
+            from_=0.2,
+            to=2.0,
+            variable=self.gamma_var,
+            command=lambda _x: self.request_preview_update(),
+        )
+        gamma_scale.grid(row=9, column=0, sticky="ew")
+
+        ttk.Checkbutton(
+            controls,
+            text="Invert brightness",
+            variable=self.invert_var,
+            command=self.request_preview_update,
+        ).grid(row=10, column=0, sticky="w", pady=(10, 0))
+
+        ttk.Label(controls, textvariable=self.status_var, wraplength=220).grid(
+            row=11, column=0, sticky="w", pady=(14, 0)
+        )
+        controls.columnconfigure(0, weight=1)
+
+        preview_frame = ttk.Frame(self.root, padding=12)
+        preview_frame.grid(row=0, column=1, sticky="nsew")
+        preview_frame.columnconfigure(0, weight=1)
+        preview_frame.rowconfigure(0, weight=1)
+
+        self.preview_label = ttk.Label(
+            preview_frame,
+            text="No image loaded",
+            anchor="center",
+            justify="center",
+            background="#1e1e1e",
+            foreground="#e9e9e9",
+        )
+        self.preview_label.grid(row=0, column=0, sticky="nsew")
+        self.preview_label.bind("<Configure>", self.request_preview_update)
+
+    def _update_drop_support_message(self) -> None:
+        if DND_FILES is None:
+            self.status_var.set(
+                "Drop support unavailable. Install tkinterdnd2 for drag and drop.\n"
+                "You can still use Open Image."
+            )
+            return
+        self.preview_label.drop_target_register(DND_FILES)
+        self.preview_label.dnd_bind("<<Drop>>", self._on_drop)
+
+    def _on_drop(self, event: tk.Event) -> None:
+        dropped = _parse_drop_files(getattr(event, "data", ""))
+        if not dropped:
+            self.status_var.set("No valid file path in drop data.")
+            return
+        self.load_image(dropped[0])
+
+    def open_image(self) -> None:
+        selected = filedialog.askopenfilename(
+            parent=self.root,
+            title="Select input image",
+            filetypes=[
+                ("Image files", "*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff *.webp"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not selected:
+            return
+        self.load_image(Path(selected))
+
+    def load_image(self, path: Path) -> None:
+        if not path.exists():
+            messagebox.showerror("Screentone", f"File not found:\n{path}", parent=self.root)
+            return
+        with Image.open(path) as src:
+            has_alpha = ("A" in src.getbands()) or ("transparency" in src.info)
+            self.source_rgba = src.convert("RGBA") if has_alpha else None
+            self.source_luma = (
+                self.source_rgba.convert("L") if self.source_rgba is not None else src.convert("L")
+            )
+        self.input_path = path
+        self.status_var.set(f"Loaded: {path.name}")
+        self.request_preview_update()
+
+    def _current_args(self) -> tuple[int, float, float, float, bool]:
+        c = int(self.cell_var.get())
+        mn = float(self.min_var.get())
+        mx = float(self.max_var.get())
+        g = float(self.gamma_var.get())
+        inv = bool(self.invert_var.get())
+        return c, mn, mx, g, inv
+
+    def request_preview_update(self, _event: tk.Event | None = None) -> None:
+        if self.preview_job is not None:
+            self.root.after_cancel(self.preview_job)
+        self.preview_job = self.root.after(120, self.render_preview)
+
+    def render_preview(self) -> None:
+        self.preview_job = None
+        if self.source_luma is None:
+            return
+
+        c, mn, mx, g, inv = self._current_args()
+        if c < 2:
+            self.status_var.set("Cell size must be at least 2.")
+            return
+        if mn > mx:
+            self.status_var.set("Min dot scale cannot be greater than max dot scale.")
+            return
+
+        img = self.source_luma
+        if inv:
+            img = Image.eval(img, lambda p: 255 - p)
+
+        tone = build_screentone(
+            gray_img=img,
+            cell_size=c,
+            min_dot_scale=max(0.0, min(1.0, mn)),
+            max_dot_scale=max(0.0, min(1.0, mx)),
+            darkness_gamma=max(g, 0.01),
+        )
+
+        area_w = max(160, self.preview_label.winfo_width())
+        area_h = max(160, self.preview_label.winfo_height())
+        shown = tone.convert("RGB")
+        shown.thumbnail((area_w - 8, area_h - 8), Image.Resampling.NEAREST)
+
+        self.preview_photo = ImageTk.PhotoImage(shown)
+        self.preview_label.configure(image=self.preview_photo, text="")
+        self.status_var.set(
+            f"Preview {tone.width}x{tone.height}  |  cell={c}, min={mn:.2f}, max={mx:.2f}, gamma={g:.2f}"
+        )
+
+    def _build_output_image(self) -> Image.Image:
+        assert self.source_luma is not None
+        c, mn, mx, g, inv = self._current_args()
+        if c < 2:
+            raise ValueError("Cell size must be at least 2.")
+        if not (0.0 <= mn <= mx <= 1.0):
+            raise ValueError("Dot scales must satisfy 0.0 <= min <= max <= 1.0.")
+        if g <= 0.0:
+            raise ValueError("Darkness gamma must be greater than 0.")
+
+        img = self.source_luma
+        if inv:
+            img = Image.eval(img, lambda p: 255 - p)
+        tone = build_screentone(
+            gray_img=img,
+            cell_size=c,
+            min_dot_scale=mn,
+            max_dot_scale=mx,
+            darkness_gamma=g,
+        )
+        if self.source_rgba is None:
+            return tone
+        alpha = self.source_rgba.getchannel("A")
+        return Image.merge("LA", (tone, alpha))
+
+    def export_image(self) -> None:
+        if self.source_luma is None or self.input_path is None:
+            messagebox.showinfo("Screentone", "Load an image first.", parent=self.root)
+            return
+        suffix = self.input_path.suffix.lower() or ".png"
+        save_path = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="Save screentone image as",
+            defaultextension=suffix,
+            initialfile=f"{self.input_path.stem}_screentone{suffix}",
+            filetypes=[
+                ("PNG image", "*.png"),
+                ("JPEG image", "*.jpg *.jpeg"),
+                ("BMP image", "*.bmp"),
+                ("TIFF image", "*.tif *.tiff"),
+                ("WebP image", "*.webp"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not save_path:
+            return
+        out = Path(save_path)
+        out_img = self._build_output_image()
+        if self.source_rgba is not None and out.suffix.lower() in {".jpg", ".jpeg"}:
+            messagebox.showerror(
+                "Screentone",
+                "JPEG does not support transparency. Choose PNG/WebP/TIFF.",
+                parent=self.root,
+            )
+            return
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out_img.save(out)
+        self.status_var.set(f"Saved: {out}")
+        _notify_gui_done_saved([out])
+
+
 def main() -> None:
     args = parse_args()
 
@@ -453,27 +763,10 @@ def main() -> None:
         convert_one_file(args, args.input, out)
         return
 
-    # GUI mode: settings dialog, then file/output pickers.
-    root = _tk_hidden_owner()
-    try:
-        if not show_settings_dialog(root, args):
-            raise SystemExit(0)
-        input_paths, single_output, output_dir = choose_input_output_paths(root)
-    finally:
-        root.destroy()
-
-    if single_output is not None:
-        convert_one_file(args, input_paths[0], single_output)
-        _notify_gui_done_saved([single_output])
-        return
-
-    assert output_dir is not None
-    written: list[Path] = []
-    for input_path in input_paths:
-        output_path = output_dir / f"{input_path.stem}_screentone{input_path.suffix}"
-        convert_one_file(args, input_path, output_path)
-        written.append(output_path)
-    _notify_gui_done_saved(written)
+    # GUI mode: full app window with preview + export.
+    root = _tk_window_owner()
+    app = ScreentoneWindow(root, args)
+    root.mainloop()
 
 
 if __name__ == "__main__":
